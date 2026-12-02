@@ -11,6 +11,15 @@ Two logical queues share the line:
 An image is cut into segments lazily, at the moment a segment starts.  This
 is what makes a segment-limit change apply to the *remaining* image bytes
 while the segment already on the wire finishes untouched.
+
+Payloads are content-addressed: an image is interned in a PayloadStore keyed
+by its SHA-256, so submitting the same bytes again (before or after delivery)
+reuses the one canonical copy instead of keeping another.  Image jobs, the
+reassembled result and every historical segment only carry a payload key plus
+an offset; the receiver keeps a running hash and byte count rather than a
+private copy of the assembled image.  Slices are taken from the store into
+short-lived buffers only while a frame is being received.  ``reset`` drops
+the store, reclaiming all payloads of the round.
 """
 
 from __future__ import annotations
@@ -53,7 +62,13 @@ def _default_segment_limit() -> int:
 
 @dataclass
 class FrameRecord:
-    """One frame that has entered the line (complete or still in flight)."""
+    """One frame that has entered the line (complete or still in flight).
+
+    The payload itself lives once in the owning :class:`PayloadStore`; image
+    records only name it (``payload_key``) and describe the slice (``offset``
+    plus ``content_bytes``) instead of holding a copy.  ``content`` is used by
+    sync frames, whose payload is free-standing and not content-addressed.
+    """
 
     frame_id: int
     kind: str  # "image" | "sync"
@@ -61,7 +76,9 @@ class FrameRecord:
     content_bytes: int
     started_ms: int
     header: bytes = b""
-    content: bytes = b""
+    content: Optional[bytes] = None
+    payload_key: Optional[str] = None
+    offset: int = 0
     image_id: Optional[int] = None
     sync_id: Optional[int] = None
     segment_seq: Optional[int] = None
@@ -85,23 +102,28 @@ class FrameRecord:
 class ImageJob:
     image_id: int
     name: str
-    content: bytes
+    payload_key: str
     sha256: str
     submitted_ms: int
     enqueue_order: int
+    size_bytes: int
     status: str = "queued"  # queued | transmitting | delivered | error
     offset: int = 0
     seq_to_send: int = 0
     expected_seq: int = 0
     segments: list[FrameRecord] = field(default_factory=list)
-    reassembled: bytes = b""
+    received_bytes: int = 0
+    received_sha256: Optional[str] = None
+    received_hasher: Any = field(
+        default_factory=lambda: hashlib.sha256(), repr=False, compare=False
+    )
     delivered_ms: Optional[int] = None
     verified: bool = False
     error: Optional[str] = None
 
     @property
     def original_bytes(self) -> int:
-        return len(self.content)
+        return self.size_bytes
 
 
 @dataclass
@@ -118,6 +140,43 @@ class SyncJob:
     @property
     def wire_bytes(self) -> int:
         return len(self.content)
+
+
+class PayloadStore:
+    """Content-addressed image payloads, one canonical copy per distinct hash.
+
+    Identical bytes share exactly one ``bytes`` object keyed by SHA-256; image
+    jobs, delivered results and every historical segment carry only the key
+    plus offsets.  A canonical copy stays for the duration of the round and is
+    reclaimed wholesale by ``reset``.
+    """
+
+    def __init__(self) -> None:
+        self._payloads: dict[str, bytes] = {}
+
+    def intern(self, key: str, data: bytes) -> str:
+        if key not in self._payloads:
+            self._payloads[key] = data
+        return key
+
+    def get(self, key: str) -> bytes:
+        return self._payloads[key]
+
+    def slice(self, key: str, offset: int, length: int) -> bytes:
+        return self._payloads[key][offset : offset + length]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._payloads
+
+    def __len__(self) -> int:
+        return len(self._payloads)
+
+    @property
+    def bytes_held(self) -> int:
+        return sum(len(payload) for payload in self._payloads.values())
+
+    def clear(self) -> None:
+        self._payloads.clear()
 
 
 class LinkEngine:
@@ -149,6 +208,9 @@ class LinkEngine:
         self.next_sync_id = 1
         self.next_frame_id = 1
         self.next_enqueue_order = 1
+        # Fresh store per round; the previous store (and every payload it held)
+        # becomes unreachable and is reclaimed with the next garbage collection.
+        self.payloads = PayloadStore()
 
     def reset(self) -> None:
         with self._lock:
@@ -163,13 +225,18 @@ class LinkEngine:
         with self._lock:
             image_id = self.next_image_id
             self.next_image_id += 1
+            sha256 = hashlib.sha256(content).hexdigest()
+            # Re-submitting identical bytes reuses the canonical copy; the
+            # incoming buffer is only needed until it has been hashed/interned.
+            payload_key = self.payloads.intern(sha256, content)
             job = ImageJob(
                 image_id=image_id,
                 name=name or f"image-{image_id}",
-                content=content,
-                sha256=hashlib.sha256(content).hexdigest(),
+                payload_key=payload_key,
+                sha256=sha256,
                 submitted_ms=self.clock_ms,
                 enqueue_order=self.next_enqueue_order,
+                size_bytes=len(content),
             )
             self.next_enqueue_order += 1
             self.image_queue.append(job)
@@ -352,7 +419,6 @@ class LinkEngine:
                 _HEADER_LAST_MASK if last else 0
             )
             header = struct.pack(">H", raw_header)
-            payload = job.content[job.offset : job.offset + take]
             frame_id = self._new_frame_id()
             frame = FrameRecord(
                 frame_id=frame_id,
@@ -361,7 +427,8 @@ class LinkEngine:
                 content_bytes=take,
                 started_ms=self.clock_ms,
                 header=header,
-                content=payload,
+                payload_key=job.payload_key,
+                offset=job.offset,
                 image_id=job.image_id,
                 segment_seq=seq,
                 last_segment=last,
@@ -397,23 +464,34 @@ class LinkEngine:
                 f"segment_sequence_gap: expected {job.expected_seq}, got {seq}"
             )
         else:
-            job.reassembled += frame.content
+            # Data count only advances for segments that were received
+            # complete; the running digest covers exactly those assembled
+            # bytes.  The slice is a transient buffer, dropped as soon as it
+            # has been hashed.
             job.expected_seq += 1
+            data = self.payloads.slice(
+                job.payload_key, frame.offset, frame.content_bytes
+            )
+            job.received_hasher.update(data)
+            job.received_bytes += frame.content_bytes
+            del data
 
         if not last:
             return None
 
         # Last segment arrived: the receiver may now deliver the image.
         if job.status != "error":
-            received_sha = hashlib.sha256(job.reassembled).hexdigest()
+            received_sha = job.received_hasher.hexdigest()  # type: ignore[union-attr]
             if (
-                len(job.reassembled) == job.original_bytes
+                job.received_bytes == job.original_bytes
                 and received_sha == job.sha256
             ):
+                job.received_sha256 = received_sha
                 job.status = "delivered"
                 job.verified = True
                 job.delivered_ms = self.clock_ms
             else:
+                job.received_sha256 = received_sha
                 job.status = "error"
                 job.error = (
                     "image_verification_failed: assembled bytes differ from original"
@@ -529,12 +607,17 @@ class LinkEngine:
                 "frames_started": len(self.frames),
                 "frames_completed": completed_frames,
             },
+            "payload_store": {
+                "unique_payloads": len(self.payloads),
+                "payload_bytes_held": self.payloads.bytes_held,
+                "image_references": len(self.images),
+            },
         }
 
     def _frame_view(self, frame: FrameRecord) -> dict[str, Any]:
         payload_base64 = None
         if frame.kind == "sync" and frame.completed:
-            payload_base64 = base64.b64encode(frame.content).decode("ascii")
+            payload_base64 = base64.b64encode(frame.content or b"").decode("ascii")
         return {
             "frame_id": frame.frame_id,
             "kind": frame.kind,
@@ -573,7 +656,9 @@ class LinkEngine:
             "segments_started": len(job.segments),
             "segments_completed": sum(1 for s in job.segments if s.completed),
             "wire_bytes_received": sum(s.bytes_received for s in job.segments),
-            "data_bytes_assembled": len(job.reassembled),
+            # Reflects the segments actually received complete so far.
+            "data_bytes_assembled": job.received_bytes,
+            "payload_shared": job.payload_key,  # content-addressed identity
             "delivered_ms": job.delivered_ms,
             "verified": job.verified,
             "error": job.error,
@@ -583,14 +668,19 @@ class LinkEngine:
     def _image_detail(self, job: ImageJob) -> dict[str, Any]:
         detail = self._image_summary(job)
         detail["segments"] = [self._frame_view(s) for s in job.segments]
+        # Digest of the segments received so far, not of the full original;
+        # `received_bytes` (data_bytes_assembled) is its exact coverage.
         detail["received_sha256"] = (
-            hashlib.sha256(job.reassembled).hexdigest()
-            if job.reassembled
+            job.received_hasher.copy().hexdigest()
+            if job.received_bytes
             else None
         )
+        # The whole image is released only after it was reassembled and its
+        # digest verified.  The bytes are served from the shared store rather
+        # than from a private assembled copy.
         detail["content_base64"] = (
-            base64.b64encode(job.reassembled).decode("ascii")
-            if job.status == "delivered"
+            base64.b64encode(self.payloads.get(job.payload_key)).decode("ascii")
+            if job.status == "delivered" and job.verified
             else None
         )
         return detail

@@ -227,3 +227,68 @@ def test_demo_endpoint_runs_the_integration_scenario():
     sizes = sorted({s["wire_bytes"] for s in body["image"]["segments"]})
     assert len(sizes) >= 2
     assert max(sizes) == 40
+
+
+def test_repeated_image_submission_keeps_ids_and_shares_payload():
+    from app.main import engine
+
+    payload = _payload(41)
+    ids = []
+    for name in ("repeat-a", "repeat-b", "repeat-c"):
+        body = client.post(
+            "/images", json={"content_base64": _b64(payload), "name": name}
+        ).json()
+        ids.append(body["image_id"])
+        assert body["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert ids == [1, 2, 3]
+    assert len(engine.payloads) == 1
+    assert engine.payloads.bytes_held == len(payload)
+
+    client.post("/segment-limit", json={"limit": 12})
+    client.post("/advance", json={"ms": 1000})
+    for image_id in ids:
+        detail = client.get(f"/images/{image_id}").json()
+        assert detail["status"] == "delivered"
+        assert detail["verified"] is True
+        assert base64.b64decode(detail["content_base64"]) == payload
+    assert len(engine.payloads) == 1
+    assert engine.get_state()["counts"]["images_delivered"] == 3
+    # Every copy still occupied the line independently, with its own image id,
+    # queue slot and segment history.
+    segments = [client.get(f"/images/{i}").json()["segments"] for i in ids]
+    assert all(len(group) > 0 for group in segments)
+    for group in segments:
+        assert [s["wire_bytes"] for s in group] == [
+            s["wire_bytes"] for s in segments[0]
+        ]
+        assert [s["segment_seq"] for s in group] == list(range(len(group)))
+
+
+def test_mid_transfer_image_query_and_reset_reclaim():
+    from app.main import engine
+
+    payload = _payload(58)
+    body = client.post("/images", json={"content_base64": _b64(payload)}).json()
+    image_id = body["image_id"]
+    client.post("/segment-limit", json={"limit": 12})  # 10 data bytes
+    client.post("/advance", json={"ms": 12})  # one segment complete
+
+    mid = client.get(f"/images/{image_id}").json()
+    assert mid["status"] == "transmitting"
+    assert mid["data_bytes_assembled"] == 10
+    assert mid["segments_completed"] == 1
+    assert mid["received_sha256"] == hashlib.sha256(payload[:10]).hexdigest()
+    assert mid["content_base64"] is None
+
+    client.post("/advance", json={"ms": 600})
+    done = client.get(f"/images/{image_id}").json()
+    assert done["status"] == "delivered"
+    assert done["data_bytes_assembled"] == len(payload)
+    assert done["received_sha256"] == done["original_sha256"]
+    assert base64.b64decode(done["content_base64"]) == payload
+
+    assert len(engine.payloads) == 1
+    client.post("/reset")
+    assert len(engine.payloads) == 0
+    assert engine.payloads.bytes_held == 0
+    assert client.get("/images").json() == []

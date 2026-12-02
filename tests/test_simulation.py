@@ -357,6 +357,148 @@ def test_queue_position_uses_identity_not_equality():
     assert first["image_id"] == 1
 
 
+# --------------------------------------------------------- shared payloads
+def test_received_sha256_is_a_real_digest_of_received_bytes_mid_transfer():
+    engine = LinkEngine(segment_limit=10)  # 8 data bytes per segment
+    payload = bytes(range(30))
+    engine.submit_image("img", payload)
+    engine.advance(10)  # exactly one segment complete
+
+    detail = engine.get_image(1)
+    assert detail["data_bytes_assembled"] == 8
+    assert detail["received_sha256"] == hashlib.sha256(payload[:8]).hexdigest()
+    # Delivered content is withheld until the whole image verifies.
+    assert detail["content_base64"] is None
+
+
+def _distinct_byte_objects(root) -> dict[int, int]:
+    """Recursively collect every distinct bytes object reachable from root."""
+
+    acc: dict[int, int] = {}
+    seen: set[int] = set()
+
+    def walk(obj, depth=0):
+        if depth > 16 or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, bytes):
+            acc[id(obj)] = len(obj)
+        elif isinstance(obj, dict):
+            for value in obj.values():
+                walk(value, depth + 1)
+        elif isinstance(obj, (list, tuple, set, frozenset)):
+            for value in obj:
+                walk(value, depth + 1)
+        elif hasattr(obj, "__dataclass_fields__"):
+            for name in obj.__dataclass_fields__:
+                walk(getattr(obj, name), depth + 1)
+        elif hasattr(obj, "__dict__"):
+            for value in vars(obj).values():
+                walk(value, depth + 1)
+
+    walk(root)
+    return acc
+
+
+def test_identical_images_share_one_payload_across_original_result_and_history():
+    engine = LinkEngine(segment_limit=50)
+    payload = bytes(range(256)) * 4  # 1024 bytes
+    for _ in range(4):
+        engine.submit_image("same", bytes(payload))
+    engine.advance(100_000)
+
+    held = _distinct_byte_objects(engine)
+    # 4 images x (original copy + assembled copy) would dominate; only one
+    # canonical 1024-byte copy should remain, plus tiny headers/notes.
+    assert max(held.values()) == len(payload)
+    assert sum(size for size in held.values() if size == len(payload)) == len(payload)
+    assert engine.payloads.bytes_held == len(payload)
+    assert len(engine.payloads) == 1
+    for image_id in range(1, 5):
+        detail = engine.get_image(image_id)
+        assert detail["status"] == "delivered"
+        assert detail["payload_shared"] == detail["original_sha256"]
+    assert engine.get_state()["counts"]["images_delivered"] == 4
+
+
+def test_duplicate_submission_keeps_independent_id_queue_and_segments():
+    engine = LinkEngine(segment_limit=10)
+    payload = b"PATROL-DUP" * 3  # 30 bytes, capacity 8
+    first = engine.submit_image("dup", payload)
+    second = engine.submit_image("dup", payload)
+    assert first["image_id"] != second["image_id"]
+    assert second["enqueue_order"] == first["enqueue_order"] + 1
+    assert second["queued_position"] == 2
+    assert len(engine.payloads) == 1
+
+    engine.advance(8)
+    state = engine.get_state()
+    assert state["queued_images"] == 2
+    assert engine.get_image(1)["queued_position"] == 1
+    assert engine.get_image(2)["queued_position"] == 2
+
+    engine.advance(1000)
+    a = engine.get_image(1)
+    b = engine.get_image(2)
+    for detail in (a, b):
+        assert detail["status"] == "delivered"
+        assert detail["verified"] is True
+        # Each duplicate still gets its own segment numbering and headers.
+        assert [s["segment_seq"] for s in detail["segments"]] == list(
+            range(detail["segments_started"])
+        )
+        assert all(s["header_bytes"] == 2 for s in detail["segments"])
+    # Same wire cost per copy: a second full pass over the bytes.
+    frames = engine.get_received(kind="image")["frames"]
+    assert len(frames) == 2 * a["segments_started"]
+
+
+def test_query_reflects_only_received_segments_mid_transfer():
+    engine = LinkEngine(segment_limit=10)  # 8 data bytes per segment
+    payload = bytes(range(30))
+    engine.submit_image("img", payload)
+
+    engine.advance(10)  # exactly one segment complete
+    mid = engine.get_image(1)
+    assert mid["status"] == "transmitting"
+    assert mid["segments_completed"] == 1
+    assert mid["data_bytes_assembled"] == 8
+    # Meaningful digest covering only the 8 received bytes, not the original.
+    assert mid["received_sha256"] == hashlib.sha256(payload[:8]).hexdigest()
+    assert mid["content_base64"] is None
+
+    engine.advance(10)  # second segment complete, third 2/10 in flight
+    mid = engine.get_image(1)
+    assert mid["data_bytes_assembled"] == 16
+    assert mid["received_sha256"] == hashlib.sha256(payload[:16]).hexdigest()
+    assert mid["received_sha256"] != mid["original_sha256"]
+    assert mid["content_base64"] is None
+
+    engine.advance(100)
+    done = engine.get_image(1)
+    assert done["data_bytes_assembled"] == 30
+    assert done["received_sha256"] == done["original_sha256"]
+    assert done["content_base64"] is not None
+
+
+def test_reset_reclaims_round_payloads():
+    engine = LinkEngine(segment_limit=100)
+    payload = bytes(range(256)) * 8  # 2048 bytes
+    engine.submit_image("a", payload)
+    engine.submit_image("b", bytes(payload))
+    engine.advance(100_000)
+    assert engine.payloads.bytes_held == len(payload)
+    assert len(engine.payloads) == 1
+
+    engine.reset()
+    assert engine.payloads.bytes_held == 0
+    assert len(engine.payloads) == 0
+    assert engine.get_images() == []
+    held = _distinct_byte_objects(engine)
+    assert len(payload) not in held.values()
+
+
+# ------------------------------------------------------------ queue / estimate
 def test_estimate_ms_to_deliver_matches_actual_for_several_images():
     engine = LinkEngine(segment_limit=7)
     engine.submit_image("a", b"A" * 11)

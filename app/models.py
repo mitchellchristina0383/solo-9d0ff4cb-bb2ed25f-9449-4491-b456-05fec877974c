@@ -105,6 +105,18 @@ class StateCounts(BaseModel):
     frames_completed: int
 
 
+class PayloadStoreView(BaseModel):
+    unique_payloads: int = Field(
+        description="当前持有的唯一图像载荷份数（字节相同的图只算一份）。"
+    )
+    payload_bytes_held: int = Field(
+        description="当前持有的图像载荷总字节数（不含段头、对时帧）。"
+    )
+    image_references: int = Field(
+        description="引用这些载荷的提交（原图与已交付结果共用同一份）。"
+    )
+
+
 class StateView(BaseModel):
     clock_ms: int
     bandwidth_bytes_per_ms: int
@@ -118,6 +130,7 @@ class StateView(BaseModel):
     queued_sync_frames: int
     in_flight_frame: Optional[FrameView]
     counts: StateCounts
+    payload_store: PayloadStoreView
 
 
 class ImageSummary(BaseModel):
@@ -132,6 +145,10 @@ class ImageSummary(BaseModel):
     segments_completed: int
     wire_bytes_received: int
     data_bytes_assembled: int
+    payload_shared: Optional[str] = Field(
+        default=None,
+        description="内容寻址的载荷键（SHA-256）：字节相同的图共用同一份载荷。",
+    )
     delivered_ms: Optional[int]
     verified: bool
     error: Optional[str]
